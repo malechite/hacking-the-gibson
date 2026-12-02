@@ -1,0 +1,81 @@
+{
+  "name": "hacking-the-gibson",
+  "displayName": "Hacking The Gibson",
+  "description": "Fly through a 90s CGI city of RAM towers while Claude Code works; its output is typed onto the towers.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "hackingTheGibson.open",
+        "title": "Hacking The Gibson: Open"
+      },
+      {
+        "command": "hackingTheGibson.demo",
+        "title": "Hacking The Gibson: Replay Demo"
+      },
+      {
+        "command": "hackingTheGibson.installHooks",
+        "title": "Hacking The Gibson: Install Claude Code Hooks"
+      },
+      {
+        "command": "hackingTheGibson.removeHooks",
+        "title": "Hacking The Gibson: Remove Claude Code Hooks"
+      }
+    ],
+    "configuration": {
+      "title": "Hacking The Gibson",
+      "properties": {
+        "hackingTheGibson.autoOpen": {
+          "type": "boolean",
+          "default": true,
+          "description": "Open the Gibson tab automatically when Claude Code becomes active in this workspace."
+        },
+        "hackingTheGibson.showToolOutput": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the first lines of tool results on the towers, as well as Claude's messages and tool calls."
+        },
+        "hackingTheGibson.speed": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0.25,
+          "maximum": 3,
+          "description": "Flight speed multiplier."
+        },
+        "hackingTheGibson.bloom": {
+          "type": "boolean",
+          "default": true,
+          "description": "Glow and scanline post-processing. Turn off on slow GPUs."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "vscode:prepublish": "node esbuild.mjs --production"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "@types/three": "^0.187.0",
+    "@types/vscode": "1.90",
+    "esbuild": "^0.28.2",
+    "three": "^0.187.0",
+    "typescript": "^7.0.2"
+  }
+}
