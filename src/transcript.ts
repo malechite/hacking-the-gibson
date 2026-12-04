@@ -13,6 +13,14 @@ export function projectDirFor(
 const RUNNING: GibsonEvent = { kind: 'state', state: 'running' };
 const WAITING: GibsonEvent = { kind: 'state', state: 'waiting' };
 
+/**
+ * A background shell command may be a dev server that never exits, so it only keeps the flight going this long.
+ * Background agents always finish, so they have no limit.
+ */
+export const SHELL_JOB_LIMIT_MS = 10 * 60 * 1000;
+
+const tag = (text: string, name: string) => new RegExp(`<${name}>([^<]*)</${name}>`).exec(text)?.[1].trim() ?? '';
+
 /** Tools that stop and ask the user something. */
 const ASKING_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode']);
 
@@ -99,13 +107,78 @@ export class TranscriptParser {
    * The caller may treat a quiet period after that as the end of the turn.
    */
   maybeDone = false;
+  /** Background agents and shell commands that were started and have not reported back yet. */
+  private jobs = new Map<string, { shell: boolean; since: number }>();
+  /** True while the last state we reported was the end of a turn (not a question). */
+  private atRest = false;
+  private now = 0;
 
   reset(): void {
     this.buf = '';
     this.maybeDone = false;
+    this.jobs.clear();
+    this.atRest = false;
   }
 
-  feed(chunk: string): GibsonEvent[] {
+  /** Background jobs that still count as work in progress. */
+  activeJobs(now: number = Date.now()): number {
+    let n = 0;
+    for (const j of this.jobs.values()) if (!j.shell || now - j.since < SHELL_JOB_LIMIT_MS) n++;
+    return n;
+  }
+
+  /** The state for "Claude's turn is over": waiting for the user, unless background jobs are still running. */
+  rest(now: number = Date.now()): GibsonEvent {
+    const jobs = this.activeJobs(now);
+    return jobs ? { kind: 'state', state: 'background', jobs } : WAITING;
+  }
+
+  private endTurn(out: GibsonEvent[]): void {
+    this.maybeDone = false;
+    this.atRest = true;
+    out.push(this.rest(this.now));
+  }
+
+  /** A tool result that says a job went to the background, or that one was stopped. */
+  private launched(result: unknown): void {
+    if (!result || typeof result !== 'object') return;
+    const r = result as Record<string, unknown>;
+    if (r.isAsync === true && typeof r.agentId === 'string') {
+      this.jobs.set(r.agentId, { shell: false, since: this.now });
+    } else if (typeof r.backgroundTaskId === 'string') {
+      this.jobs.set(r.backgroundTaskId, { shell: true, since: this.now });
+    } else if (typeof r.task_id === 'string' && typeof r.message === 'string' && /stopped/i.test(r.message)) {
+      this.finished(r.task_id, []);
+    }
+  }
+
+  /** A `<task-notification>`: a background job reporting that it has ended. Progress notes carry no status. */
+  private notice(text: string, out: GibsonEvent[]): boolean {
+    const t = text.trimStart();
+    if (!t.startsWith('<task-notification>')) return false;
+    const id = tag(t, 'task-id');
+    if (id && tag(t, 'status')) this.finished(id, out);
+    return true;
+  }
+
+  /** A notification handed to Claude as a message: it is starting a turn to deal with it. */
+  private delivered(text: string, out: GibsonEvent[]): void {
+    if (!this.notice(text, out)) return;
+    this.maybeDone = false;
+    this.atRest = false;
+    out.push(RUNNING);
+  }
+
+  private finished(id: string, out: GibsonEvent[]): void {
+    if (!this.jobs.delete(id) || !this.atRest) return;
+    if (this.activeJobs(this.now)) out.push(this.rest(this.now));
+    // The last one is back. Claude normally picks up from here by itself; if nothing follows, the caller's
+    // quiet period settles it as waiting.
+    else this.maybeDone = true;
+  }
+
+  feed(chunk: string, now: number = Date.now()): GibsonEvent[] {
+    this.now = now;
     this.buf += chunk;
     const out: GibsonEvent[] = [];
     let nl: number;
@@ -130,10 +203,12 @@ export class TranscriptParser {
     if (o.isSidechain) return;
 
     if (o.type === 'system') {
-      if (o.subtype === 'turn_duration') {
-        this.maybeDone = false;
-        out.push(WAITING);
-      }
+      if (o.subtype === 'turn_duration') this.endTurn(out);
+      return;
+    }
+    // Notifications are queued the moment a job ends, even if Claude is busy and reads them later.
+    if (o.type === 'queue-operation') {
+      if (o.operation === 'enqueue' && typeof o.content === 'string') this.notice(o.content, out);
       return;
     }
     if (o.type !== 'user' && o.type !== 'assistant') return;
@@ -141,10 +216,13 @@ export class TranscriptParser {
 
     if (o.type === 'user') {
       if (o.isMeta) return;
+      this.launched(o.toolUseResult);
       if (typeof content === 'string') {
+        this.delivered(content, out);
         const t = cleanPrompt(content);
         if (!t) return;
         this.maybeDone = false;
+        this.atRest = false;
         out.push({ kind: 'prompt', text: t }, RUNNING);
         return;
       }
@@ -157,6 +235,7 @@ export class TranscriptParser {
           const t = resultText(b);
           if (t) out.push({ kind: 'result', text: t });
         } else if (b.type === 'text' && typeof b.text === 'string') {
+          this.delivered(b.text, out);
           const t = cleanPrompt(b.text);
           if (t) {
             any = true;
@@ -166,6 +245,7 @@ export class TranscriptParser {
       }
       if (any) {
         this.maybeDone = false;
+        this.atRest = false;
         out.push(RUNNING);
       }
       return;
@@ -188,11 +268,15 @@ export class TranscriptParser {
       }
     }
     const stop = o.message?.stop_reason;
-    if (asking || (stop === 'end_turn' && !tool)) {
+    if (asking) {
       this.maybeDone = false;
+      this.atRest = false;
       out.push(WAITING);
+    } else if (stop === 'end_turn' && !tool) {
+      this.endTurn(out);
     } else {
       this.maybeDone = prose && !tool && !stop;
+      this.atRest = false;
       out.push(RUNNING);
     }
   }

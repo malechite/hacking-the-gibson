@@ -12,12 +12,28 @@ import { Billboards } from './towerText.ts';
 
 declare function acquireVsCodeApi(): { postMessage(msg: unknown): void };
 
-const SPEED: Record<GibsonState, number> = { running: 38, idle: 14, waiting: 38 };
+const SPEED: Record<GibsonState, number> = { running: 38, background: 30, idle: 14, waiting: 38 };
 /** After the user answers, linger this long so their prompt can be seen typing. */
 const DEPART_HOLD = 1.3;
 
+/** Passing a tower with text on it: the glance builds over this stretch of path ahead of the face... */
+const GAZE_IN: [number, number] = [170, 110];
+/** ...and lets go over this one, so the camera is looking down the avenue again as it goes by. */
+const GAZE_OUT: [number, number] = [60, 24];
+/** Fraction of cruise speed shed at the height of a glance. */
+const GAZE_SLOW = 0.42;
+/** How far the look target is pulled from the avenue toward the tower. */
+const GAZE_TURN = 0.5;
+/** Lean into the glance, in radians. */
+const GAZE_ROLL = 0.05;
+
+const smooth = (from: number, to: number, x: number) => {
+  const t = Math.min(1, Math.max(0, (x - from) / (to - from)));
+  return t * t * (3 - 2 * t);
+};
+
 const CRT = {
-  uniforms: { tDiffuse: { value: null }, uLines: { value: 600 } },
+  uniforms: { tDiffuse: { value: null }, uLines: { value: 600 }, uFringe: { value: 0.004 } },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
     void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
@@ -25,11 +41,12 @@ const CRT = {
   fragmentShader: /* glsl */ `
     uniform sampler2D tDiffuse;
     uniform float uLines;
+    uniform float uFringe;
     varying vec2 vUv;
     void main() {
       vec2 c = vUv - 0.5;
       float r2 = dot(c, c);
-      vec2 off = c * r2 * 0.004;
+      vec2 off = c * r2 * uFringe;
       vec3 col = vec3(
         texture2D(tDiffuse, vUv + off).r,
         texture2D(tDiffuse, vUv).g,
@@ -47,12 +64,14 @@ class Gibson {
   private camera = new THREE.PerspectiveCamera(62, 1, 0.5, 900);
   private composer: EffectComposer;
   private crt: ShaderPass;
+  private glow: UnrealBloomPass;
   private city: City;
   private flight = new Flight();
   private boards: Billboards;
   private hud = document.createElement('div');
 
   private state: GibsonState = 'idle';
+  private jobs = 0;
   private speedMul = 1;
   private bloom = true;
   private time = 0;
@@ -60,6 +79,8 @@ class Gibson {
   private hoverBlend = 0;
   private holdUntil = 0;
   private roll = 0;
+  private gaze = 0;
+  private gazeAt = new THREE.Vector3();
   private look = new THREE.Vector3();
   private lookReady = false;
 
@@ -79,7 +100,8 @@ class Gibson {
 
     this.composer = new EffectComposer(this.renderer);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.composer.addPass(new UnrealBloomPass(new THREE.Vector2(1, 1), 0.38, 0.35, 0.3));
+    this.glow = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.38, 0.35, 0.3);
+    this.composer.addPass(this.glow);
     this.crt = new ShaderPass(CRT);
     this.composer.addPass(this.crt);
     this.composer.addPass(new OutputPass());
@@ -111,6 +133,17 @@ class Gibson {
     this.crt.uniforms.uLines.value = h / 2;
   }
 
+  /** Preview only (?more=2): turn everything up. 1 is the normal scene. */
+  amplify(n: number): void {
+    const k = Math.min(5, Math.max(1, n));
+    this.speedMul = 1 + (k - 1) * 0.9;
+    this.glow.strength = 0.38 * (1 + (k - 1) * 0.6);
+    this.glow.radius = Math.min(1, 0.35 + (k - 1) * 0.12);
+    this.crt.uniforms.uFringe.value = 0.004 * (1 + (k - 1) * 2.5);
+    this.camera.fov = Math.min(100, 62 + (k - 1) * 10);
+    this.camera.updateProjectionMatrix();
+  }
+
   handle(msg: ToWebview): void {
     if (msg.type === 'config') {
       this.speedMul = msg.speed;
@@ -128,6 +161,7 @@ class Gibson {
     if (ev.kind === 'state') {
       const prev = this.state;
       this.state = ev.state;
+      this.jobs = ev.jobs ?? 0;
       if (ev.state === 'waiting' && prev !== 'waiting') this.boards.beginHover(ev.reason);
       else if (ev.state !== 'waiting' && prev === 'waiting') this.boards.endHover();
       return;
@@ -146,7 +180,19 @@ class Gibson {
     const holding = this.time < this.holdUntil;
 
     // Speed: cruise, or brake so we arrive level with the tower we are stopping at.
-    let vTarget = SPEED[this.state] * this.speedMul;
+    // Ease off and glance at a tower with text on it as we come up to it.
+    const focus = hover || holding || this.state === 'waiting' ? null : this.boards.focus();
+    let gazeTarget = 0;
+    if (focus) {
+      const ahead = focus.sFace - f.odo;
+      gazeTarget = smooth(GAZE_IN[0], GAZE_IN[1], ahead) * smooth(GAZE_OUT[1], GAZE_OUT[0], ahead);
+      // Only take up a new tower once the last glance has mostly let go, so the view never snaps across.
+      if (this.gaze < 0.08 || this.gazeAt.distanceToSquared(focus.pos) < 1) this.gazeAt.copy(focus.pos);
+      else if (this.gazeAt.distanceToSquared(focus.pos) >= 1) gazeTarget = 0;
+    }
+    this.gaze += (gazeTarget - this.gaze) * (1 - Math.exp(-dt * 2.2));
+
+    let vTarget = SPEED[this.state] * this.speedMul * (1 - GAZE_SLOW * this.gaze);
     if (hover) vTarget = Math.min(vTarget, Math.max(0, hover.sStop - f.odo) * 1.4);
     else if (this.state === 'waiting' || holding) vTarget = 0;
     this.v += (vTarget - this.v) * (1 - Math.exp(-dt * 2.5));
@@ -172,6 +218,8 @@ class Gibson {
       this.p.y += Math.sin(this.time * 0.8) * 0.5 * h;
       this.target.lerp(this.hoverFace, h);
     }
+    const g = this.gaze * (1 - h);
+    if (g > 0.0005) this.target.lerp(this.gazeAt, GAZE_TURN * g);
     if (!this.lookReady) {
       this.look.copy(this.target);
       this.lookReady = true;
@@ -184,7 +232,11 @@ class Gibson {
     const az = this.a.z;
     f.point(f.odo + 42, this.a).sub(f.point(f.odo + 40, this.b)).normalize();
     const turn = ax * this.a.z - az * this.a.x;
-    this.roll += (turn * 0.3 * (1 - h) - this.roll) * (1 - Math.exp(-dt * 2));
+    // Which side the tower is on, to lean toward it.
+    this.b.copy(this.gazeAt).sub(this.p);
+    const side = Math.sign(ax * this.b.z - az * this.b.x);
+    const rollTarget = (turn * 0.3 + side * GAZE_ROLL * this.gaze) * (1 - h);
+    this.roll += (rollTarget - this.roll) * (1 - Math.exp(-dt * 2));
 
     this.camera.position.copy(this.p);
     this.camera.lookAt(this.look);
@@ -193,7 +245,14 @@ class Gibson {
     this.city.update(this.camera.position, this.time, dt);
     this.boards.update(dt, this.time);
 
-    const label = this.state === 'waiting' ? 'AWAITING INPUT' : this.state === 'running' ? 'UPLINK ACTIVE' : 'STANDBY';
+    const label =
+      this.state === 'waiting'
+        ? 'AWAITING INPUT'
+        : this.state === 'running'
+          ? 'UPLINK ACTIVE'
+          : this.state === 'background'
+            ? `BACKGROUND JOBS: ${this.jobs}`
+            : 'STANDBY';
     this.hud.textContent = `GIBSON // ${label} // ${String(Math.round(this.v * 10)).padStart(3, '0')} KPS`;
   }
 
@@ -235,6 +294,9 @@ if (inVsCode) {
   // ?warp=20 jumps 20 seconds into the demo before the first frame (for screenshots).
   const params = new URLSearchParams(location.search);
   if (params.get('bloom') === '0') gibson.handle({ type: 'config', speed: 1, bloom: false });
+  // ?more=2 turns up speed, glow, colour fringing and field of view (1 to 5).
+  const more = Number(params.get('more') ?? 1);
+  if (more > 1) gibson.amplify(more);
   const warp = Number(params.get('warp') ?? 0);
   for (let t = 0; t < warp; t += 1 / 30) advance(1 / 30);
 }

@@ -10,6 +10,8 @@ import { projectDirFor, TranscriptParser } from './transcript.ts';
 
 /** How long assistant prose with no recorded stop reason may sit before we call the turn finished. */
 const QUIET_MS = 8000;
+/** How often to look again while background jobs are keeping the flight going (shell jobs stop counting after a while). */
+const RECHECK_MS = 30000;
 
 export function activate(context: vscode.ExtensionContext): void {
   const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -18,6 +20,7 @@ export function activate(context: vscode.ExtensionContext): void {
   let panel: GibsonPanel | undefined;
   let dismissed = false; // user closed the tab: do not reopen it on our own
   let state: GibsonState = 'idle';
+  let jobs: number | undefined;
   let demoTimers: ReturnType<typeof setTimeout>[] = [];
   let quietTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -30,7 +33,7 @@ export function activate(context: vscode.ExtensionContext): void {
       context.extensionUri,
       () => {
         sendConfig();
-        panel?.post({ type: 'event', event: { kind: 'state', state } });
+        panel?.post({ type: 'event', event: { kind: 'state', state, jobs } });
       },
       () => {
         panel = undefined;
@@ -43,8 +46,9 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const emit = (ev: GibsonEvent) => {
     if (ev.kind === 'state') {
-      if (ev.state === state) return;
+      if (ev.state === state && ev.jobs === jobs) return;
       state = ev.state;
+      jobs = ev.jobs;
     } else if (ev.kind === 'result' && !cfg().get('showToolOutput', true)) {
       return;
     }
@@ -61,16 +65,17 @@ export function activate(context: vscode.ExtensionContext): void {
     const transcripts = new DirFollower(projectDirFor(workspace), (text, switched) => {
       if (switched) parser.reset();
       const events = parser.feed(text);
+      clearTimeout(quietTimer);
+      if (parser.maybeDone) quietTimer = setTimeout(() => emit(parser.rest()), QUIET_MS);
       if (!events.length) return;
       if (!panel && !dismissed && cfg().get('autoOpen', true)) openPanel();
       stopDemo();
       events.forEach(emit);
-      clearTimeout(quietTimer);
-      if (parser.maybeDone) {
-        quietTimer = setTimeout(() => emit({ kind: 'state', state: 'waiting' }), QUIET_MS);
-      }
     });
     transcripts.start();
+    const recheck = setInterval(() => {
+      if (state === 'background') emit(parser.rest());
+    }, RECHECK_MS);
 
     let hookBuf = '';
     const hookEvents = new DirFollower(HOOK_DIR, (text) => {
@@ -79,7 +84,8 @@ export function activate(context: vscode.ExtensionContext): void {
       hookBuf = lines.pop() ?? '';
       for (const line of lines) {
         const ev = line.trim() && hookLineToEvent(line, workspace);
-        if (ev) emit(ev);
+        if (!ev) continue;
+        emit(ev.kind === 'state' && ev.turnEnd ? parser.rest() : ev);
       }
     });
     hookEvents.start();
@@ -89,6 +95,7 @@ export function activate(context: vscode.ExtensionContext): void {
         transcripts.stop();
         hookEvents.stop();
         clearTimeout(quietTimer);
+        clearInterval(recheck);
       },
     });
   }
@@ -133,6 +140,7 @@ export function activate(context: vscode.ExtensionContext): void {
       stopDemo();
       p.post({ type: 'reset' });
       state = 'idle';
+      jobs = undefined;
       demoTimers = DEMO.map((d) => setTimeout(() => emit(d.event), d.at * 1000));
     }),
 

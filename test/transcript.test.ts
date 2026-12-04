@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import { test } from 'node:test';
 import { hookLineToEvent, mergeHooks, stripHooks } from '../src/hooks.ts';
 import { DirFollower } from '../src/tail.ts';
-import { projectDirFor, summarizeTool, TranscriptParser } from '../src/transcript.ts';
+import { projectDirFor, SHELL_JOB_LIMIT_MS, summarizeTool, TranscriptParser } from '../src/transcript.ts';
 import { wrap, wrapClamped } from '../webview/wrap.ts';
 
 const line = (o: unknown) => JSON.stringify(o) + '\n';
@@ -163,4 +163,98 @@ test('wrap', () => {
   assert.deepEqual(wrap('a\n\n\n\nb\n', 10), ['a', '', 'b']);
   assert.deepEqual(wrap('x'.repeat(25), 10), ['x'.repeat(10), 'x'.repeat(10), 'x'.repeat(5)]);
   assert.deepEqual(wrapClamped('a\nb\nc\nd', 10, 3), ['a', 'b', '…']);
+});
+
+const launchAgent = (agentId: string) =>
+  user([{ type: 'tool_result', content: 'Async agent launched successfully.' }], {
+    toolUseResult: { isAsync: true, status: 'async_launched', agentId },
+  });
+const launchShell = (backgroundTaskId: string) =>
+  user([{ type: 'tool_result', content: 'Command running in background' }], { toolUseResult: { backgroundTaskId } });
+const notification = (id: string, status = 'completed') =>
+  `<task-notification>\n<task-id>${id}</task-id>\n<status>${status}</status>\n<summary>finished</summary>\n</task-notification>`;
+const enqueue = (content: string) => line({ type: 'queue-operation', operation: 'enqueue', content });
+const done = (text: string) => assistant([{ type: 'text', text }], 'end_turn');
+const states = (events: { kind: string }[]) => events.filter((e) => e.kind === 'state');
+const bg = (jobs: number) => ({ kind: 'state', state: 'background', jobs });
+const waiting = { kind: 'state', state: 'waiting' };
+const running = { kind: 'state', state: 'running' };
+
+test('ending a turn with background agents out keeps the flight going until the last reports back', () => {
+  const p = new TranscriptParser();
+  assert.deepEqual(states(p.feed(launchAgent('a1') + launchAgent('a2') + done('Two explorations are running.'))), [
+    running,
+    running,
+    bg(2),
+  ]);
+
+  // First one back: Claude takes a short turn, and is still waiting on the other.
+  assert.deepEqual(states(p.feed(enqueue(notification('a1')))), [bg(1)]);
+  assert.deepEqual(states(p.feed(user(notification('a1')) + done('One is back; still waiting on the other.'))), [
+    running,
+    bg(1),
+  ]);
+
+  // Last one back. If it is never handed to Claude, a quiet period settles it as waiting.
+  assert.deepEqual(p.feed(enqueue(notification('a2'))), []);
+  assert.equal(p.maybeDone, true);
+  assert.deepEqual(p.rest(), waiting);
+  // Normally it is handed over at once, and Claude takes its turn.
+  assert.deepEqual(p.feed(user(notification('a2'))), [running]);
+  assert.equal(p.maybeDone, false);
+  assert.deepEqual(states(p.feed(done('Here is the plan.'))), [waiting]);
+});
+
+test('a notification that arrives while Claude is working is counted without changing state', () => {
+  const p = new TranscriptParser();
+  p.feed(launchAgent('a1'));
+  assert.deepEqual(p.feed(enqueue(notification('a1', 'failed'))), []);
+  assert.equal(p.maybeDone, false);
+  assert.deepEqual(states(p.feed(done('Done.'))), [waiting]);
+});
+
+test('a progress notification with no status does not end the job', () => {
+  const p = new TranscriptParser();
+  p.feed(launchAgent('a1') + done('Running.'));
+  assert.deepEqual(p.feed(enqueue('<task-notification>\n<task-id>a1</task-id>\n<summary>50%</summary>')), []);
+  assert.equal(p.activeJobs(), 1);
+});
+
+test('a question pauses the flight even with background jobs out', () => {
+  const p = new TranscriptParser();
+  const events = p.feed(
+    launchAgent('a1') + assistant([{ type: 'tool_use', name: 'AskUserQuestion', input: { questions: [] } }]),
+  );
+  assert.deepEqual(states(events).at(-1), waiting);
+});
+
+test('a background shell command counts for a limited time; a stopped one not at all', () => {
+  const p = new TranscriptParser();
+  const t0 = 1_000_000;
+  assert.deepEqual(states(p.feed(launchShell('b1') + done('Build started.'), t0)).at(-1), bg(1));
+  assert.deepEqual(p.rest(t0 + SHELL_JOB_LIMIT_MS - 1), bg(1));
+  assert.deepEqual(p.rest(t0 + SHELL_JOB_LIMIT_MS), waiting);
+
+  const q = new TranscriptParser();
+  q.feed(launchShell('b2'));
+  q.feed(
+    user([{ type: 'tool_result', content: 'stopped' }], {
+      toolUseResult: { message: 'Successfully stopped task: b2 (npm run dev)', task_id: 'b2', task_type: 'local_bash' },
+    }),
+  );
+  assert.deepEqual(states(q.feed(done('Stopped the server.'))), [waiting]);
+});
+
+test('reset forgets background jobs', () => {
+  const p = new TranscriptParser();
+  p.feed(launchAgent('a1'));
+  p.reset();
+  assert.deepEqual(states(p.feed(done('Hi.'))), [waiting]);
+});
+
+test('Stop and idle hooks mark the end of a turn; a permission prompt does not', () => {
+  const hook = (o: object) => hookLineToEvent(JSON.stringify({ cwd: '/w', ...o }), '/w');
+  assert.equal((hook({ event: 'Stop' }) as any).turnEnd, true);
+  assert.equal((hook({ event: 'Notification', type: 'idle_prompt', message: 'x' }) as any).turnEnd, true);
+  assert.equal((hook({ event: 'PermissionRequest', tool: 'Bash' }) as any).turnEnd, undefined);
 });

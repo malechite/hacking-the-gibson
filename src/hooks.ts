@@ -76,9 +76,11 @@ export function hookLineToEvent(line: string, workspacePath: string): GibsonEven
       return { kind: 'state', state: 'waiting', reason: `Permission needed: ${o.tool ?? 'tool'}` };
     case 'Notification':
       if (o.type && !WAITING_NOTIFICATIONS.has(o.type)) return null;
+      // An idle prompt, like Stop, only says the turn is over: Claude may still be waiting on background jobs.
+      if (o.type === 'idle_prompt') return { kind: 'state', state: 'waiting', turnEnd: true };
       return { kind: 'state', state: 'waiting', reason: typeof o.message === 'string' ? o.message : undefined };
     case 'Stop':
-      return { kind: 'state', state: 'waiting' };
+      return { kind: 'state', state: 'waiting', turnEnd: true };
     case 'UserPromptSubmit':
       return { kind: 'state', state: 'running' };
     default:

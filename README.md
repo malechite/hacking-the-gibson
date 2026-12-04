@@ -31,9 +31,15 @@ VS Code gives extensions no stable way to read what a terminal displays, so the 
 
 The flight pauses when:
 
-- Claude finishes its turn,
+- Claude finishes its turn and has nothing running in the background,
 - Claude asks a question or presents a plan,
 - (with hooks installed) Claude Code asks for permission to run a tool.
+
+### Background jobs
+
+When Claude ends its turn with background agents or background shell commands still running, the prompt is open but Claude will carry on by itself when they report back. The flight keeps going, a little slower, and the status line reads `BACKGROUND JOBS: 2`. It pauses once the last job has finished and Claude has had its say. A question or a permission prompt still pauses it at once.
+
+A background shell command only counts for its first 10 minutes, so a dev server left running does not keep the flight going for the rest of the session.
 
 ### Permission prompts
 

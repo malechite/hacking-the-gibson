@@ -23,8 +23,12 @@ export const DEMO: { at: number; event: GibsonEvent }[] = [
   { at: 31.0, event: { kind: 'tool', text: 'Edit src/net/admin.ts' } },
   { at: 33.0, event: { kind: 'tool', text: '$ npm test' } },
   { at: 35.0, event: { kind: 'result', text: '  47 passing (1s)' } },
-  { at: 36.5, event: { kind: 'text', text: 'Done. The admin routes now use the same token bucket, with 5 new tests.' } },
-  { at: 36.6, event: wait },
+  { at: 36.5, event: { kind: 'tool', text: 'Agent: Audit the remaining routes' } },
+  { at: 37.5, event: { kind: 'text', text: "The admin routes now use the same token bucket. An audit of the remaining routes is running in the background; I'll report when it is back." } },
+  { at: 37.6, event: { kind: 'state', state: 'background', jobs: 1 } },
+  { at: 46.0, event: run },
+  { at: 47.0, event: { kind: 'text', text: 'Done. The audit found no other unthrottled routes, and all 47 tests pass.' } },
+  { at: 47.1, event: wait },
 ];
 
-export const DEMO_LENGTH = 50;
+export const DEMO_LENGTH = 60;

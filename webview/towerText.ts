@@ -46,6 +46,8 @@ class Panel {
   typed = 0;
   slot: Slot | null = null;
   cursor = false;
+  /** The camera slows and turns toward this panel as it passes. */
+  linger = false;
   private drawnTyped = -1;
   private drawnBlink = false;
   private sinceDraw = 1;
@@ -74,6 +76,7 @@ class Panel {
     this.rows = [];
     this.typed = 0;
     this.cursor = false;
+    this.linger = false;
     this.drawnTyped = -1;
     this.mat.opacity = 0;
     const [r, g, b] = slot.color;
@@ -180,6 +183,8 @@ export class Billboards {
   private history: Row[] = [];
   private fill: Panel | null = null;
   private nextIdx = 0;
+  /** Counts towers given queued text, so that every other one is lingered at. */
+  private filled = 0;
   private cols: number;
   hover: Hover | null = null;
 
@@ -242,6 +247,7 @@ export class Billboards {
       if (!open) {
         this.fill = this.claim(MIN_AHEAD);
         if (!this.fill) return;
+        this.fill.linger = this.filled++ % 2 === 0;
         // A fresh tower should not start with a blank spacer row.
         while (this.queue.length && this.queue[0].text === '') this.queue.shift();
         continue;
@@ -288,6 +294,18 @@ export class Billboards {
     this.hover.panel.cursor = false;
     this.hover.panel.fit(0);
     this.hover = null;
+  }
+
+  /** The nearest tower ahead that is worth slowing down to read, if any. */
+  focus(): Slot | null {
+    const odo = this.flight.odo;
+    let best: Slot | null = null;
+    for (const p of this.panels) {
+      if (!p.slot || !p.linger || !p.rows.length || p === this.hover?.panel) continue;
+      if (p.slot.sFace <= odo) continue;
+      if (!best || p.slot.sFace < best.sFace) best = p.slot;
+    }
+    return best;
   }
 
   clear(): void {
